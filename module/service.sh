@@ -41,6 +41,7 @@ log(){ echo "$(date 2>/dev/null) $*" >> "$LOG"; }
 # ---------------------------------------------------------------------------
 TA_BOOST=100
 EAS=/proc/perfmgr/boost_ctrl/eas_ctrl
+TA_NODE=/dev/stune/top-app/schedtune.boost
 
 (
   until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
@@ -49,16 +50,38 @@ EAS=/proc/perfmgr/boost_ctrl/eas_ctrl
   if [ ! -e "$EAS/debug_ta_boost" ]; then
     log "perfmgr eas_ctrl absent - top-app boost NOT applied"
   else
-    # Re-assert a few times over the first minute in case anything in the
-    # late boot path initialises the perfmgr kickers after we do.
-    n=0
-    while [ $n -lt 4 ]; do
-      echo "$TA_BOOST" > "$EAS/debug_ta_boost" 2>/dev/null
-      echo 0 > /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null
-      n=$((n+1))
-      [ $n -lt 4 ] && sleep 15
+    echo "$TA_BOOST" > "$EAS/debug_ta_boost" 2>/dev/null
+    echo 0 > /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null
+    log "top-app boost applied: debug_ta_boost=$(cat $EAS/debug_ta_boost 2>/dev/null) stune=$(cat $TA_NODE 2>/dev/null) prefer_idle=$(cat /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null)"
+
+    # -----------------------------------------------------------------------
+    # debug_ta_boost is EDGE-TRIGGERED, not level-enforced.
+    #
+    # Writing it applies the value once. If something else later zeroes the
+    # stune group directly, perfmgr does NOT re-assert - you are left with
+    # debug_ta_boost reading 100 while the actual boost is 0, i.e. it fails
+    # silently and stays failed until reboot. Observed live:
+    #
+    #   debug_ta_boost = 100
+    #   /dev/stune/top-app/schedtune.boost = 0
+    #
+    # The trigger is rare (it survived app launches, screen off/on, idle, and
+    # cpuset edits in targeted testing) but it did happen during a long run,
+    # most likely a PowerHAL hint path that writes the stune node directly
+    # rather than going through perfmgr. Re-writing the SAME value restores it
+    # - no edge required - so a cheap poll is enough to make it level-enforced.
+    # -----------------------------------------------------------------------
+    fixes=0
+    while true; do
+      sleep 30
+      cur=$(cat "$TA_NODE" 2>/dev/null)
+      if [ -n "$cur" ] && [ "$cur" != "$TA_BOOST" ]; then
+        echo "$TA_BOOST" > "$EAS/debug_ta_boost" 2>/dev/null
+        fixes=$((fixes+1))
+        # cap the logging so this cannot grow without bound
+        [ $fixes -le 10 ] && log "boost had dropped to '$cur' - re-asserted (fix #$fixes)"
+      fi
     done
-    log "top-app boost: debug_ta_boost=$(cat $EAS/debug_ta_boost 2>/dev/null) stune=$(cat /dev/stune/top-app/schedtune.boost 2>/dev/null) prefer_idle=$(cat /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null)"
   fi
 ) &
 

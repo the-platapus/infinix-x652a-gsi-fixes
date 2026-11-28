@@ -124,6 +124,33 @@ module applying it, three more reps gave p90 26–28 ms and missed vsync **0, 0,
 though sustained load will differ, since top-app tasks now run at high frequency whenever active.
 Only the top-app cgroup is affected; background is untouched.
 
+### `debug_ta_boost` is edge-triggered — it can fail silently
+
+Writing it applies the value once. If something else later zeroes the stune group directly,
+perfmgr does **not** re-assert, leaving this state:
+
+```
+/proc/perfmgr/boost_ctrl/eas_ctrl/debug_ta_boost = 100
+/dev/stune/top-app/schedtune.boost               = 0
+```
+
+The kicker still reads 100 while the boost is actually off, and it stays off until reboot. It
+survived every targeted test — app launches, screen off/on, 15 s idle, even editing
+`/dev/cpuset/system-background/cpus` — but it did happen during a long benchmark run, so the
+trigger is real and rare. Most likely a PowerHAL hint path that writes the stune node directly
+instead of going through perfmgr.
+
+Re-writing the **same** value restores it (no edge needed), so the module polls every 30 s and
+rewrites when the stune node disagrees. Verified by forcing the failure by hand:
+
+```
+before:          debug_ta=100 stune=100
+echo 0 > stune:  debug_ta=100 stune=0     <- silent-failure state
+re-write 100:    debug_ta=100 stune=100   <- recovered
+```
+
+This also means **any measurement of this knob must verify the stune node, not the kicker.**
+
 ### `prefer_idle` must stay 0
 
 | | p90 frame | missed vsync |
