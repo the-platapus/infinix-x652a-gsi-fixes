@@ -38,6 +38,11 @@ renders the bar at exactly the cutout height.
 
 ### 2. SystemUI crash-loops on roughly every other boot
 
+Validated live: the watchdog fired on four separate bad boots during testing, each time detecting
+the failure in 20 s and recovering the device within ~85 s, versus the minutes Android takes to
+half-recover on its own. Bad boots correlate with `fps_hal` starting late — 70.7 s on a failed
+boot versus 40–42 s on good ones.
+
 ```
 java.lang.NullPointerException: Attempt to read from field
   'int android.hardware.fingerprint.FingerprintSensorPropertiesInternal.sensorType'
@@ -83,8 +88,17 @@ The saturation value must be **exactly `1.0`** — SurfaceFlinger tests for ineq
 
 ## Install
 
-Flash `dist/x652a-gsi-fixes.zip` in Magisk and reboot. Requires Magisk (tested on v27.2) and a
-`/system/product/overlay` that Magisk can overlay.
+**The watchdog** ships as a Magisk module: flash `dist/x652a-gsi-fixes.zip` and reboot.
+Tested on Magisk v27.2.
+
+**The cutout RRO must NOT go in a Magisk module.** It targets `android`, so zygote has to be able
+to open it, and zygote does not see Magisk's mounts — doing so produces a zygote crash loop that
+looks like a broken boot. See *Gotcha* in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md). Install
+`overlay/X652ACutoutFix.apk` into the real partition instead, via TWRP or a writable `/system`:
+
+```sh
+cp X652ACutoutFix.apk /product/overlay/ && chmod 644 /product/overlay/X652ACutoutFix.apk
+```
 
 ## Caveats
 

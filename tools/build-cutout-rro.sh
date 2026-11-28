@@ -34,11 +34,17 @@ cat > "$B/res/values/config.xml" <<XML
 XML
 # Mirror the vendor RRO's manifest shape: static overlay on "android", no targetName.
 # priority 100 so it sorts above the GSI's product RRO (effective priority 10).
+# NOTE: <application android:hasCode="false"/> is REQUIRED. Infinix's own RRO
+# omits it, but that APK was built against compileSdk 28; Android 12's
+# PackageManager rejects a manifest with no <application> or <instrumentation>:
+#   "Failed to parse ...: <manifest> does not contain an <application> or <instrumentation>"
+# Omitting it produced a silently-unscanned overlay AND a zygote crash loop.
 cat > "$B/AndroidManifest.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="$PKG" android:versionCode="1" android:versionName="1.0">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="32" />
+    <application android:hasCode="false" android:label="X652A Cutout Fix" />
     <overlay android:targetPackage="android"
              android:isStatic="true"
              android:priority="100" />

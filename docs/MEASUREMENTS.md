@@ -108,3 +108,55 @@ applied at all — the governor stayed `schedplus` throughout, and its "performa
 requested `MIN_FREQS="900000 400000"`, which are simply the hardware minimums. Its daemon logged
 `Failed to apply: powersave` **4136 times** and `Configuration loaded. 0 profiles found` on every
 start.
+
+---
+
+# Gotcha: a framework RRO cannot be delivered by a Magisk module
+
+This cost several reboots and caused a visibly degraded system, so it is worth recording.
+
+The cutout overlay targets `android` (framework-res). Shipping it inside a Magisk module at
+`system/product/overlay/X652ACutoutFix.apk` **does not work**, and fails in a way that looks
+like something else.
+
+**Symptom 1 — silently unscanned**, because the manifest had no `<application>`:
+
+```
+W PackageManager: Failed to parse /system/product/overlay/X652ACutoutFix.apk:
+  (at Binary XML file line #2): <manifest> does not contain an <application> or <instrumentation>
+```
+
+Infinix's own RRO omits `<application>` too, but it was built against `compileSdk 28`. Android 12
+rejects it. Fix: `<application android:hasCode="false" />`.
+
+**Symptom 2 — zygote crash loop**, which persists even after symptom 1 is fixed:
+
+```
+F zygote : jni_internal.cc:748] JNI FatalError called: (zygote)
+           Failed open(/system/product/overlay/X652ACutoutFix.apk, 0): No such file or directory
+```
+
+Every ~10 seconds, forever. The file plainly exists and `system_server` can read it — it scans
+the package fine (`pm list packages` shows `com.x652a.cutoutfix`). **zygote cannot**, because
+Magisk's mounts live in a namespace zygote does not inherit. A framework RRO must be loadable by
+zygote, since framework resources are loaded there.
+
+Result: the package registers, the overlay never activates (`cmd overlay list` does not show it),
+the cutout stays at the vendor value, and zygote dies in a loop. The user-visible effect is a
+system that boots with a status bar but where **apps fail to launch, load partially, or hang** —
+which is easy to misattribute to the fingerprint race.
+
+**The overlay is therefore not in the Magisk module.** It must be installed into the real
+partition, where zygote can see it:
+
+```sh
+# needs TWRP, or phh's rw-system on a writable /system
+cp X652ACutoutFix.apk /product/overlay/
+chmod 644 /product/overlay/X652ACutoutFix.apk
+chcon u:object_r:vendor_overlay_file:s0 /product/overlay/X652ACutoutFix.apk   # or system_file
+```
+
+`/system` here is `/dev/root` mounted read-only with ~32 MB free, so the 8.5 KB APK fits.
+
+Non-framework RROs (targeting an ordinary app) are not affected by this, since those are loaded
+by the app process, not zygote.
