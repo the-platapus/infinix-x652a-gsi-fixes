@@ -169,6 +169,66 @@ Two throughput benchmarks (cold launch, I/O) said "no kernel-level tweak helps o
 That conclusion held for throughput and was wrong for *responsiveness*. Frame timing was the only
 measurement that could see it, and the knob that works is not the one AOSP documents.
 
+## Rejected: everything else on the responsiveness path
+
+With `debug_ta_boost=100` already applied, four further tweaks were tested with the hardened
+harness (alternating up/down swipes so the list never bottoms out, 5 reps per block, screen and
+keyguard and boost state all asserted before every rep, frame count reported). All four failed.
+
+| tweak | p90 (med) | missed vsync (med) | verdict |
+|---|---|---|---|
+| *baseline* `ta=100` | 26 ms | 1 | — |
+| GPU `gpu_bottom_freq`/`gpu_cust_boost_freq` = 650000 | 27 ms | 0 | no effect |
+| `debug_fg_boost=100` (boosts SurfaceFlinger) | 27 ms | 1 | no effect |
+| `system-background` cpuset `2-7` → `0-7` | 27 ms | 2 | no effect |
+| `sched_wakeup_granularity_ns` 2→1 ms, `min_granularity` 3→1 ms, `latency` 10→6 ms | 27 ms | 3 | no effect |
+| *baseline repeat (control)* | 23 ms | 1 | — |
+
+**Always run the control twice.** Baseline measured 26 ms at the start of the sweep and 23 ms at
+the end with identical settings, so the noise floor is ~3 ms — every tweak above sits inside it.
+
+The cpuset one deserves a specific warning because it **looked** like a winner. A single-shot
+run gave control 28 ms / 3 missed vsync twice and the wide cpuset 26 ms / 1, with both controls
+agreeing exactly. Interleaved A/B/A/B over 10 reps per arm, it evaporated:
+
+```
+control 2-7 : p90 med=27ms  mVsync med=3   p90[29 28 30 24 21 27 22 29 27 26]
+wide    0-7 : p90 med=27ms  mVsync med=2   p90[28 32 26 27 26 27 26 29 26 25]
+```
+
+Two agreeing controls are not enough when the arms are not interleaved.
+
+### Why none of it works, and where the remaining time actually goes
+
+The frame breakdown (`dumpsys gfxinfo <pkg> framestats`, parsed by header name — Android 12
+inserted `FrameTimelineVsyncId`, `InputEventId`, `FrameDeadline` and `FrameInterval`, so fixed
+column indices give nonsense) with the boost already on:
+
+| stage | median | p90 |
+|---|---|---|
+| input handling | 0.58 ms | 0.87 ms |
+| traversal (measure/layout) | 0.16 ms | 0.24 ms |
+| draw (record displaylist) | 0.83 ms | 13.35 ms |
+| sync + texture upload | 0.79 ms | 1.15 ms |
+| **GPU (issue draw → swap)** | **8.68 ms** | **14.05 ms** |
+| **swap → frame completed** | **9.36 ms** | **12.31 ms** |
+| TOTAL (vsync → completed) | 23.05 ms | 39.96 ms |
+
+App-side CPU work is **~2.4 ms of a 23 ms frame**. The top-app boost already collected everything
+available on that path; the remaining ~18 ms is GPU plus composition. That is why no further
+CPU-side knob moves the needle, and it is the honest ceiling here:
+
+- GPU DVFS is **not** broken and **not** stuck. Sampled during an actual scroll, load reaches
+  72–77% and the clock moves across all three OPPs (400/500/650 MHz) on stock settings. Reading
+  `g_cur_opp_idx = 2` and `gpu_loading = 0` off an idle device and concluding otherwise was wrong.
+  A floor at 650 MHz changes nothing because the GPU already goes there when asked.
+- `usesClientComposition=true usesDeviceComposition=false` — HWC 2.1 on this vendor blob elects
+  CLIENT for the whole display, so composition runs on the same GE8320 that is already the
+  bottleneck. Not a tunable.
+
+Remaining headroom is GPU capability and the vendor HWC, neither of which is reachable from
+userspace.
+
 ## Already correct — do not "fix"
 
 - **zram is enabled**: 2.9 GB, `lz4`, ~0 used. `swappiness=100` and `page-cluster=0` are already
