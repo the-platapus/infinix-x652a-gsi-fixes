@@ -38,10 +38,23 @@ renders the bar at exactly the cutout height.
 
 ### 2. SystemUI crash-loops on roughly every other boot
 
-Validated live: the watchdog fired on four separate bad boots during testing, each time detecting
-the failure in 20 s and recovering the device within ~85 s, versus the minutes Android takes to
-half-recover on its own. Bad boots correlate with `fps_hal` starting late — 70.7 s on a failed
-boot versus 40–42 s on good ones.
+Validated live. `ro.boottime.vendor.fps_hal` turns out to be a clean predictor — read straight
+out of the watchdog log over eight consecutive boots:
+
+| `fps_hal` ready | StatusBar | outcome |
+|---|---|---|
+| **70.4 s** | 0 | bad — auto-rebooted |
+| 41.6 s | ok | good |
+| **69.8 s** | 0 | bad — auto-rebooted |
+| 40.6 s | ok | good |
+| **69.4 s** | 0 | bad — auto-rebooted |
+| 40.8 s | ok | good |
+| **69.7 s** | 0 | bad — auto-rebooted |
+| 40.5 s | ok | good |
+
+Perfectly bimodal: ~69–70 s always fails, ~40–42 s always succeeds, 4/4 each way with no overlap.
+The watchdog caught every one, detecting the failure in 20 s and recovering the device in ~85 s,
+versus the minutes Android takes to half-recover on its own.
 
 ```
 java.lang.NullPointerException: Attempt to read from field
@@ -91,19 +104,49 @@ The saturation value must be **exactly `1.0`** — SurfaceFlinger tests for ineq
 **The watchdog** ships as a Magisk module: flash `dist/x652a-gsi-fixes.zip` and reboot.
 Tested on Magisk v27.2.
 
-**The cutout RRO must NOT go in a Magisk module.** It targets `android`, so zygote has to be able
-to open it, and zygote does not see Magisk's mounts — doing so produces a zygote crash loop that
-looks like a broken boot. See *Gotcha* in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md). Install
-`overlay/X652ACutoutFix.apk` into the real partition instead, via TWRP or a writable `/system`:
+**The cutout RRO must NOT go in a Magisk module**, and it cannot go in `/product` either.
+It targets `android`, so zygote has to open it, and zygote does not see Magisk's mounts — that
+produces a zygote crash loop that looks like a broken boot. `/product` is no good because on this
+GSI it is not a partition at all, just a directory inside the system image, and that image is a
+block-deduplicated ext4 (`shared_blocks`) the kernel refuses to remount rw.
+
+It goes in **`/vendor/overlay/`** — Infinix's original Android 9 partition, ordinary ext4, no
+`shared_blocks`, no dm-verity, 318 MB free. No recovery needed:
 
 ```sh
-cp X652ACutoutFix.apk /product/overlay/ && chmod 644 /product/overlay/X652ACutoutFix.apk
+adb push X652ACutoutFix.apk /sdcard/
+adb shell su -c 'mount -o rw,remount /vendor && \
+  cp /sdcard/X652ACutoutFix.apk /vendor/overlay/ && \
+  chown root:root /vendor/overlay/X652ACutoutFix.apk && \
+  chmod 644       /vendor/overlay/X652ACutoutFix.apk && \
+  chcon u:object_r:vendor_overlay_file:s0 /vendor/overlay/X652ACutoutFix.apk && \
+  sync && mount -o ro,remount /vendor'
+adb reboot
 ```
+
+`tools/install-cutout-rro.sh` does all of the above, reboots, and verifies; `--remove` undoes it
+and `--verify` just prints the current cutout.
+
+Verify by hand after reboot — the second rect is the cutout:
+
+```sh
+adb shell dumpsys display | grep -o 'Bounds=\[[^]]*\]' | head -1
+# before:  Bounds=[Rect(0, 0 - 0, 0), Rect(0, 0 -  80, 76), ...]
+# after:   Bounds=[Rect(0, 0 - 0, 0), Rect(0, 0 - 104, 77), ...]
+```
+
+Full reasoning, including the two other routes that do not work, is in
+[docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 ## Caveats
 
 - The cutout numbers are measured for **this** panel. Other units may differ — rebuild if so.
 - The cutout RRO is self-signed; it works because static RROs on a read-only partition are
   trusted by path, not signature.
-- `/product` overlays outrank `/vendor` ones (priority 10 vs 4), which is why this wins over
-  Infinix's own `framework-res__auto_generated_rro.apk`.
+- It beats Infinix's own `framework-res__auto_generated_rro.apk` **from inside the same
+  partition**, via `android:priority="100"` in the manifest against their `0`. AOSP sorts static
+  overlays by `(android:priority, path)` and applies them in that order, last one wins.
+- The `mPriority` shown by `cmd overlay dump` is the resulting *index*, not the manifest value —
+  ours lands at **21**, Infinix's at **4**. Do not read those as partition precedence.
+- Writing to `/vendor` is persistent and survives Magisk being removed or the module being
+  uninstalled. A vendor OTA or vendor reflash wipes it.
