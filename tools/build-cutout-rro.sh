@@ -11,9 +11,13 @@
 # Output: X652ACutoutFix.apk and cutout-fix-magisk.zip (flash in Magisk, reboot).
 set -euo pipefail
 W="${1:-104}"; H="${2:-77}"
-SDK=/home/abdul/Android/Sdk
-BT="$SDK/build-tools/36.0.0"
-JAR="$SDK/platforms/android-34/android.jar"
+# Point SDK at your Android SDK, or export ANDROID_SDK_ROOT / ANDROID_HOME.
+SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+BT="${BUILD_TOOLS:-$SDK/build-tools/36.0.0}"
+JAR="${PLATFORM_JAR:-$SDK/platforms/android-34/android.jar}"
+for p in "$BT/aapt2" "$BT/zipalign" "$BT/apksigner" "$JAR"; do
+  [ -e "$p" ] || { echo "missing: $p"; echo "set ANDROID_SDK_ROOT, or BUILD_TOOLS / PLATFORM_JAR"; exit 1; }
+done
 PKG=com.x652a.cutoutfix
 OUT=X652ACutoutFix.apk
 # cutout path coords are relative to top-centre of a 720px-wide panel
