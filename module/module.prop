@@ -1,0 +1,6 @@
+id=x652agsifixes
+name=Infinix X652A GSI Fixes
+version=v1.0
+versionCode=1
+author=measured on-device, not copied
+description=Display cutout correction (104x77 vs vendor's 80x76) and a recovery watchdog for the AOSP 12 fingerprint boot race that crash-loops SystemUI. Every change in here was measured; see docs/MEASUREMENTS.md for the popular tweaks that were tested and rejected.
