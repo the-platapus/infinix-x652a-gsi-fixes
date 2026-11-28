@@ -1,2 +1,3 @@
 *.keystore
 dist/*.zip
+*.idsig
