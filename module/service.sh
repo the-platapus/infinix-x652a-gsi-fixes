@@ -43,46 +43,85 @@ TA_BOOST=100
 EAS=/proc/perfmgr/boost_ctrl/eas_ctrl
 TA_NODE=/dev/stune/top-app/schedtune.boost
 
+# ---------------------------------------------------------------------------
+# system-background cpuset width.
+#
+# Stock is "2-7", which excludes cpu0 and cpu1. On this SoC cpu0-3 are the FAST
+# cores, so AOSP's intent for that restriction - keep background system work off
+# the big cores - is not what "2-7" actually does here; it would have to be
+# "4-7". What "2-7" does accomplish is keeping SurfaceFlinger, which lives in
+# this group and touches every frame, off two of the four fast cores. And it
+# protects nothing, because top-app is already "0-7".
+#
+# Honest status of the measurement: widening this to "0-7" could NOT be shown to
+# help. A single-shot run looked promising (control 28ms/3 missed vsync twice,
+# wide 26ms/1) but interleaved A/B/A/B over 10 reps per arm came out level -
+# p90 median 27ms both ways. With a ~3ms noise floor that test could only have
+# resolved effects of roughly 3ms or more, so a real 1-2ms gain would have been
+# invisible to it. "Undetectable at this sample size", not "proven absent".
+#
+# Adopted on mechanism, not measurement: there is a plausible reason it helps,
+# no measured downside, and the cpuset controls only WHICH cpus a task may run
+# on - priority is still handled by the cpu cgroup and nice values, so this does
+# not hand background work a larger share of the CPU.
+# ---------------------------------------------------------------------------
+SYSBG_CPUS=0-7
+SYSBG_NODE=/dev/cpuset/system-background/cpus
+
 (
   until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
   sleep 5
 
-  if [ ! -e "$EAS/debug_ta_boost" ]; then
-    log "perfmgr eas_ctrl absent - top-app boost NOT applied"
-  else
+  have_boost=0
+  if [ -e "$EAS/debug_ta_boost" ]; then
+    have_boost=1
     echo "$TA_BOOST" > "$EAS/debug_ta_boost" 2>/dev/null
     echo 0 > /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null
-    log "top-app boost applied: debug_ta_boost=$(cat $EAS/debug_ta_boost 2>/dev/null) stune=$(cat $TA_NODE 2>/dev/null) prefer_idle=$(cat /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null)"
+  else
+    log "perfmgr eas_ctrl absent - top-app boost NOT applied"
+  fi
 
-    # -----------------------------------------------------------------------
-    # debug_ta_boost is EDGE-TRIGGERED, not level-enforced.
-    #
-    # Writing it applies the value once. If something else later zeroes the
-    # stune group directly, perfmgr does NOT re-assert - you are left with
-    # debug_ta_boost reading 100 while the actual boost is 0, i.e. it fails
-    # silently and stays failed until reboot. Observed live:
-    #
-    #   debug_ta_boost = 100
-    #   /dev/stune/top-app/schedtune.boost = 0
-    #
-    # The trigger is rare (it survived app launches, screen off/on, idle, and
-    # cpuset edits in targeted testing) but it did happen during a long run,
-    # most likely a PowerHAL hint path that writes the stune node directly
-    # rather than going through perfmgr. Re-writing the SAME value restores it
-    # - no edge required - so a cheap poll is enough to make it level-enforced.
-    # -----------------------------------------------------------------------
-    fixes=0
-    while true; do
-      sleep 30
+  [ -w "$SYSBG_NODE" ] && echo "$SYSBG_CPUS" > "$SYSBG_NODE" 2>/dev/null
+
+  log "applied: stune=$(cat $TA_NODE 2>/dev/null) prefer_idle=$(cat /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null) sysbg=$(cat $SYSBG_NODE 2>/dev/null)"
+
+  # -------------------------------------------------------------------------
+  # Level-enforce both. debug_ta_boost is EDGE-TRIGGERED: writing it applies the
+  # value once, and if something else later zeroes the stune group directly,
+  # perfmgr does NOT re-assert. You are left with debug_ta_boost reading 100
+  # while the actual boost is 0 - it fails silently and stays failed until
+  # reboot. Observed live:
+  #
+  #   debug_ta_boost                     = 100
+  #   /dev/stune/top-app/schedtune.boost = 0
+  #
+  # Rare (it survived app launches, screen off/on, idle and cpuset edits in
+  # targeted testing) but it did happen during a long run, most likely a
+  # PowerHAL hint path writing the stune node directly instead of going through
+  # perfmgr. Re-writing the SAME value restores it, no edge required.
+  #
+  # The cpuset is polled too, since libprocessgroup/init may rewrite it.
+  # -------------------------------------------------------------------------
+  bfix=0; cfix=0
+  while true; do
+    sleep 30
+
+    if [ "$have_boost" = "1" ]; then
       cur=$(cat "$TA_NODE" 2>/dev/null)
       if [ -n "$cur" ] && [ "$cur" != "$TA_BOOST" ]; then
         echo "$TA_BOOST" > "$EAS/debug_ta_boost" 2>/dev/null
-        fixes=$((fixes+1))
-        # cap the logging so this cannot grow without bound
-        [ $fixes -le 10 ] && log "boost had dropped to '$cur' - re-asserted (fix #$fixes)"
+        bfix=$((bfix+1))
+        [ $bfix -le 10 ] && log "boost had dropped to '$cur' - re-asserted (fix #$bfix)"
       fi
-    done
-  fi
+    fi
+
+    cur=$(cat "$SYSBG_NODE" 2>/dev/null)
+    if [ -n "$cur" ] && [ "$cur" != "$SYSBG_CPUS" ]; then
+      echo "$SYSBG_CPUS" > "$SYSBG_NODE" 2>/dev/null
+      cfix=$((cfix+1))
+      [ $cfix -le 10 ] && log "sysbg cpuset reverted to '$cur' - re-asserted (fix #$cfix)"
+    fi
+  done
 ) &
 
 # ===========================================================================

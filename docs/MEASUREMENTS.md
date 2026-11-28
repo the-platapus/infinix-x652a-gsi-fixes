@@ -169,7 +169,7 @@ Two throughput benchmarks (cold launch, I/O) said "no kernel-level tweak helps o
 That conclusion held for throughput and was wrong for *responsiveness*. Frame timing was the only
 measurement that could see it, and the knob that works is not the one AOSP documents.
 
-## Rejected: everything else on the responsiveness path
+## The other four tweaks: three dead, one adopted on mechanism
 
 With `debug_ta_boost=100` already applied, four further tweaks were tested with the hardened
 harness (alternating up/down swipes so the list never bottoms out, 5 reps per block, screen and
@@ -180,23 +180,54 @@ keyguard and boost state all asserted before every rep, frame count reported). A
 | *baseline* `ta=100` | 26 ms | 1 | — |
 | GPU `gpu_bottom_freq`/`gpu_cust_boost_freq` = 650000 | 27 ms | 0 | no effect |
 | `debug_fg_boost=100` (boosts SurfaceFlinger) | 27 ms | 1 | no effect |
-| `system-background` cpuset `2-7` → `0-7` | 27 ms | 2 | no effect |
+| `system-background` cpuset `2-7` → `0-7` | 27 ms | 2 | **adopted anyway — see below** |
 | `sched_wakeup_granularity_ns` 2→1 ms, `min_granularity` 3→1 ms, `latency` 10→6 ms | 27 ms | 3 | no effect |
 | *baseline repeat (control)* | 23 ms | 1 | — |
 
 **Always run the control twice.** Baseline measured 26 ms at the start of the sweep and 23 ms at
 the end with identical settings, so the noise floor is ~3 ms — every tweak above sits inside it.
 
-The cpuset one deserves a specific warning because it **looked** like a winner. A single-shot
-run gave control 28 ms / 3 missed vsync twice and the wide cpuset 26 ms / 1, with both controls
-agreeing exactly. Interleaved A/B/A/B over 10 reps per arm, it evaporated:
+### The cpuset one: adopted despite the measurement
+
+A single-shot run looked like a win — control 28 ms / 3 missed vsync **twice**, wide 26 ms / 1,
+both controls agreeing exactly. Interleaved A/B/A/B over 10 reps per arm, it came out level:
 
 ```
 control 2-7 : p90 med=27ms  mVsync med=3   p90[29 28 30 24 21 27 22 29 27 26]
 wide    0-7 : p90 med=27ms  mVsync med=2   p90[28 32 26 27 26 27 26 29 26 25]
 ```
 
-Two agreeing controls are not enough when the arms are not interleaved.
+**It is in the module anyway**, and the reasoning is worth being precise about, because the
+first version of this document got it wrong by writing "rejected".
+
+*No detectable difference is not the same as no difference.* With 10 reps per arm against a
+~3 ms noise floor, this test could only resolve effects of roughly 3 ms or more. A real 1–2 ms
+gain would be invisible to it however many times it ran. The correct conclusion is
+**"undetectable at this sample size"**, not "proven absent" — and the table above should be read
+that way for all four rows.
+
+So the tie-break is mechanism, and mechanism favours wide:
+
+- Stock `2-7` excludes cpu0 and cpu1, and on this SoC **cpu0-3 are the fast cores**. AOSP's
+  intent for restricting `system-background` is "keep background system work off the big cores",
+  which on this topology would have to be `4-7`. `2-7` does not implement that intent; it is
+  incoherent here.
+- It protects nothing, because `top-app` is already `0-7`. Nothing is being reserved.
+- What it *does* do is keep **SurfaceFlinger** — which lives in `system-background` and touches
+  every single frame — off two of the four fast cores.
+- A cpuset controls only *which* CPUs a task may use. Priority still comes from the `cpu` cgroup
+  and nice values, so widening it does not hand background work a larger share of the CPU.
+
+No measured downside, a plausible mechanism, and a measurement too coarse to rule it out: take
+the wide one. `taskset` confirms the effect on SurfaceFlinger — affinity mask `fc` → `ff`.
+
+### On reading "no effect" in this document
+
+Every negative result here is bounded by the noise floor of the harness that produced it, which
+for the frame-timing tests is ~3 ms of p90. Tweaks are recorded as failing when they cannot be
+distinguished from the control, which rules out *large* wins, not small ones. Where a change has
+a sound mechanism and no measured cost, that is a reason to take it despite a null result — as
+with the cpuset above. Where it has neither, it stays out.
 
 ### Why none of it works, and where the remaining time actually goes
 

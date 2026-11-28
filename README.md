@@ -113,6 +113,17 @@ Scroll in Settings, 10 swipes/rep, 3 reps, screen awake:
 
 After a reboot with the module applying it: p90 26–28 ms, missed vsync **0, 0, 1**.
 
+The module also widens the **`system-background` cpuset from `2-7` to `0-7`**. Stock excludes
+cpu0 and cpu1 — fast cores on this SoC — from the group that contains SurfaceFlinger, while
+`top-app` is already `0-7` so nothing is being reserved. This could not be *shown* to help
+(interleaved A/B/A/B came out level at p90 27 ms), but the test could only resolve effects above
+its ~3 ms noise floor, so that is "undetectable", not "absent". Taken on mechanism: plausible
+benefit, no measured cost, and `taskset` confirms SurfaceFlinger's affinity mask goes `fc` → `ff`.
+
+Both settings are **level-enforced** — a 30 s poll rewrites them if anything reverts them, because
+`debug_ta_boost` is edge-triggered and can otherwise fail silently (kicker reads 100, actual boost
+0, until reboot).
+
 `prefer_idle` is deliberately held at `0` — setting it to `1` made things markedly worse
 (p90 27–38 ms → 53–73 ms), because on this topology **cpu0-3 are the fast cores** and cpu4-7 the
 slow ones, so "any idle CPU" means "a weak CPU".
