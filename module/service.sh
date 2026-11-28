@@ -1,7 +1,70 @@
 #!/system/bin/sh
-# ---------------------------------------------------------------------------
-# Fingerprint boot race - recovery watchdog.
+MODDIR=${0%/*}
+LOG="$MODDIR/boot-watchdog.log"
+MARK=/data/local/tmp/.x652a_autoreboot
+log(){ echo "$(date 2>/dev/null) $*" >> "$LOG"; }
+
+# ===========================================================================
+# 1. Permanent top-app schedtune boost
+# ===========================================================================
+# Writing /dev/stune/top-app/schedtune.boost directly DOES NOT STICK. That node
+# is an output, not an input: MTK's PowerHAL boosts top-app to 100 for an app
+# launch and then writes its own baseline (0) back on expiry, wiping whatever
+# you put there. Measured:
 #
+#   echo 50 > /dev/stune/top-app/schedtune.boost
+#   ~257ms  50 -> 100     (PowerHAL launch boost)
+#   ~461ms  100 -> 0      (PowerHAL restores ITS baseline, not yours)
+#
+# The real arbiter is MTK perfmgr at /proc/perfmgr/boost_ctrl/eas_ctrl/, which
+# has separate "kicker" inputs. PowerHAL requests through perfserv_ta_boost;
+# debug_ta_boost is an independent channel that sets a floor. Transient boosts
+# then layer on top and fall back to the floor instead of to zero. Verified to
+# survive app launch, screen off/on and long idle.
+#
+# Value: 100. Measured on scroll (Settings, 10 swipes/rep, 3 reps, screen awake):
+#
+#   boost    janky     p90 frame   missed vsync   mean cpu0
+#      0     92.0%     73-77ms          67         1013 MHz
+#     25     91.7%        69ms          35         1209 MHz
+#     50     85.9%     57-73ms          40         1677 MHz
+#    100     42.7%     28-36ms         2.3         1770 MHz
+#
+# Missed vsyncs 67 -> 2.3. Reproduced across two independent runs.
+# Cold app launch shows NO benefit from this (it is I/O and classloading bound,
+# already CPU-saturated) - the win is entirely in the idle-to-active ramp, so
+# only frame-timing measures it.
+#
+# prefer_idle stays 0. Setting it to 1 made things markedly worse here
+# (p90 27-38ms -> 53-73ms) because on this HMP topology cpu0-3 are the FAST
+# cores and cpu4-7 the slow ones, so "any idle CPU" means "a weak CPU".
+# ---------------------------------------------------------------------------
+TA_BOOST=100
+EAS=/proc/perfmgr/boost_ctrl/eas_ctrl
+
+(
+  until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+  sleep 5
+
+  if [ ! -e "$EAS/debug_ta_boost" ]; then
+    log "perfmgr eas_ctrl absent - top-app boost NOT applied"
+  else
+    # Re-assert a few times over the first minute in case anything in the
+    # late boot path initialises the perfmgr kickers after we do.
+    n=0
+    while [ $n -lt 4 ]; do
+      echo "$TA_BOOST" > "$EAS/debug_ta_boost" 2>/dev/null
+      echo 0 > /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null
+      n=$((n+1))
+      [ $n -lt 4 ] && sleep 15
+    done
+    log "top-app boost: debug_ta_boost=$(cat $EAS/debug_ta_boost 2>/dev/null) stune=$(cat /dev/stune/top-app/schedtune.boost 2>/dev/null) prefer_idle=$(cat /dev/stune/top-app/schedtune.prefer_idle 2>/dev/null)"
+  fi
+) &
+
+# ===========================================================================
+# 2. Fingerprint boot race - recovery watchdog
+# ===========================================================================
 # AOSP 12 bug: FingerprintManager.isPowerbuttonFps() (FingerprintManager.java:1045)
 # calls getFirstFingerprintSensor(), which returns null while
 # getSensorPropertiesInternal() is still empty, then dereferences .sensorType
@@ -27,11 +90,6 @@
 # boot already auto-rebooted, we log and stop, so a persistently broken device
 # never ends up in a reboot loop.
 # ---------------------------------------------------------------------------
-MODDIR=${0%/*}
-LOG="$MODDIR/boot-watchdog.log"
-MARK=/data/local/tmp/.x652a_autoreboot
-log(){ echo "$(date 2>/dev/null) $*" >> "$LOG"; }
-
 (
   until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
   log "boot_completed  fps_hal=$(getprop init.svc.vendor.fps_hal) boottime=$(getprop ro.boottime.vendor.fps_hal)"

@@ -43,21 +43,104 @@ Sequential read, cold cache, on `noop`:
 
 **Verdict: leave at 128.**
 
-## Rejected: schedtune top-app boost
+## CORRECTED: top-app schedtune boost — this one works, and it is the single biggest win
 
-The kernel has `CONFIG_SCHED_TUNE=y` and `/dev/stune/top-app/schedtune.boost` is writable, but
-sits at `0` — Android 12's GSI no longer writes stune values (AOSP moved to uclamp, which this
-4.9 kernel does not have). That looked like a real gap worth closing.
+This was originally recorded here as *rejected*. That was wrong, on three counts at once, and
+the correction is worth more than the original entry.
 
-Settings cold launch, A/B/A/B interleaved, 5 measured reps each:
+### The original (wrong) test
+
+Settings **cold launch**, A/B/A/B interleaved, 5 measured reps each:
 
 | | run 1 | run 2 | avg |
 |---|---|---|---|
 | `boost=0 prefer_idle=0` | 953 ms | 943 ms | **948 ms** |
 | `boost=10 prefer_idle=1` | 959 ms | 968 ms | **964 ms** |
 
-**Verdict: no benefit, marginally negative. Not applied.** Plausibly MTK's `schedplus` governor
-does not consume schedtune, and/or app launch here is not CPU-frequency-bound.
+Three compounding errors:
+
+1. **Wrong metric.** Cold app launch is I/O- and classloading-bound and already saturates the
+   CPU, so there is no idle headroom for a boost to recover. Re-measured across a full sweep, it
+   is flat to within noise at every boost level — 0/10/25/50/100 all land on 928–947 ms for
+   Settings. Cold launch simply cannot see this knob.
+2. **Wrong value.** `boost=10` is far too small to matter. The effect does not become visible
+   until 50 and is dramatic at 100.
+3. **Wrong knob, and it would not have stuck anyway.** See below.
+
+### Why writing `/dev/stune/top-app/schedtune.boost` never sticks
+
+That node is an **output, not an input**. MTK's PowerHAL
+(`vendor.mediatek.hardware.power@2.0-service`, running as `power-hal-2-0`) boosts top-app for an
+app launch and then writes *its own* baseline back on expiry, wiping whatever you put there:
+
+```
+echo 50 > /dev/stune/top-app/schedtune.boost
+  ~257ms :  50 -> 100     PowerHAL launch boost
+  ~461ms : 100 -> 0       PowerHAL restores ITS baseline, not yours
+final after 15s: 0
+```
+
+Idle, it survives indefinitely — 12 s of polling with and without touch input showed no change,
+which is why a casual test can look like it worked. The reset is **event-driven, not timed**: it
+fires on the next app launch.
+
+### The knob that does stick
+
+MTK perfmgr arbitrates at `/proc/perfmgr/boost_ctrl/eas_ctrl/`, with separate kicker inputs:
+
+```
+perfserv_ta_boost   what PowerHAL requests
+debug_ta_boost      an independent channel - sets a floor
+current_ta_boost    the resulting transient value
+```
+
+Writing `debug_ta_boost` sets a floor that PowerHAL cannot drop below; its transient boosts layer
+on top and fall back to the floor instead of to zero. Verified to survive app launch, a second
+launch, screen off, screen on and 30 s idle:
+
+```
+echo 50 > /proc/perfmgr/boost_ctrl/eas_ctrl/debug_ta_boost
+  perfserv_ta=0 debug_ta=50 current_ta=0 | stune=50
+  app launch -> current_ta spikes to 1100 | stune=50   <- holds
+  screen off/on, 30s idle                 | stune=50
+```
+
+### Measured effect
+
+Scroll in Settings, 10 swipes per rep, 3 reps, **screen forced awake**:
+
+| `debug_ta_boost` | janky frames | p90 frame | p95 | missed vsync | mean cpu0 |
+|---|---|---|---|---|---|
+| 0 | 92.0% | 73–77 ms | 77 ms | **67** | 1013 MHz |
+| 25 | 91.7% | 69 ms | 69–73 ms | 35 | 1209 MHz |
+| 50 | 85.9% | 57–73 ms | 61–73 ms | 40 | 1677 MHz |
+| **100** | **42.7%** | **28–36 ms** | **38 ms** | **2.3** | 1770 MHz |
+
+Missed vsyncs **67 → 2.3**, p90 frame time **~75 ms → ~31 ms**, and frames actually delivered per
+scroll rose from ~114 to ~145. Reproduced across two independent runs. After a reboot with the
+module applying it, three more reps gave p90 26–28 ms and missed vsync **0, 0, 1**.
+
+`thermal_zone0` stayed at 28 °C throughout, so there is no thermal penalty in this workload —
+though sustained load will differ, since top-app tasks now run at high frequency whenever active.
+Only the top-app cgroup is affected; background is untouched.
+
+### `prefer_idle` must stay 0
+
+| | p90 frame | missed vsync |
+|---|---|---|
+| `boost=100 prefer_idle=0` | **27–38 ms** | **1–4** |
+| `boost=100 prefer_idle=1` | 53–73 ms | 24–61 |
+
+On a normal EAS device `prefer_idle` helps latency. Here it hurts badly, because of the
+topology: **cpu0-3 are the fast cores** (900–2001 MHz) and cpu4-7 the slow ones (400–1500 MHz),
+so "place on any idle CPU" keeps putting UI threads on weak cores rather than waiting for a fast
+one. This is the opposite of the usual big.LITTLE numbering and is easy to get backwards.
+
+### Lesson
+
+Two throughput benchmarks (cold launch, I/O) said "no kernel-level tweak helps on this device".
+That conclusion held for throughput and was wrong for *responsiveness*. Frame timing was the only
+measurement that could see it, and the knob that works is not the one AOSP documents.
 
 ## Already correct — do not "fix"
 
@@ -80,13 +163,15 @@ governor and there is no safe way to validate it here, so it was left alone.
 
 ## What actually moved the needle
 
-None of it was kernel-level.
+Most of it was not kernel-level — the one exception is the top-app boost, which is,
+and which is also the largest single improvement here.
 
 | Change | Measured effect |
 |---|---|
 | Removed the `perfmtk` module | green video flashing gone entirely |
 | `persist.sys.sf.color_saturation` 1.1 → 1.0 | `forceClientComposition` true → false on every layer; SF CPU 39.4% → 11.6% of a core; GPU missed frames ~21/s → 4.4/s |
 | Airplane mode (no SIM present) | stopped a RIL loop NPE-ing `system_server` on every service-state poll |
+| `debug_ta_boost=100` (top-app schedtune floor) | scroll missed-vsync **67 → ~0**; p90 frame **~75 ms → ~27 ms** |
 
 ### About `perfmtk` specifically
 

@@ -88,6 +88,39 @@ partially, or hang.
 A real fix needs a framework with the null check (Android 13+) or a SystemUI build without the
 Pixel keyguard slice provider.
 
+### 3. Nothing boosts top-app, so the UI ramps too slowly
+
+Android 12 moved to `uclamp`, which this 4.9 kernel does not have, so the GSI writes no schedtune
+values at all and `/dev/stune/top-app/schedtune.boost` sits at `0`. On this SoC that leaves the
+scheduler ramping far too lazily for interactive work.
+
+**Writing that node directly does not stick.** It is an output, not an input — MTK's PowerHAL
+boosts top-app for an app launch and then writes its own baseline (`0`) back on expiry, wiping
+whatever you put there, on the *next app launch* rather than on a timer. The module instead
+writes MTK perfmgr's independent kicker channel, which sets a floor PowerHAL cannot drop below:
+
+```
+/proc/perfmgr/boost_ctrl/eas_ctrl/debug_ta_boost = 100
+```
+
+Scroll in Settings, 10 swipes/rep, 3 reps, screen awake:
+
+| `debug_ta_boost` | janky frames | p90 frame | missed vsync |
+|---|---|---|---|
+| 0 | 92.0% | 73–77 ms | **67** |
+| 50 | 85.9% | 57–73 ms | 40 |
+| **100** | **42.7%** | **28–36 ms** | **2.3** |
+
+After a reboot with the module applying it: p90 26–28 ms, missed vsync **0, 0, 1**.
+
+`prefer_idle` is deliberately held at `0` — setting it to `1` made things markedly worse
+(p90 27–38 ms → 53–73 ms), because on this topology **cpu0-3 are the fast cores** and cpu4-7 the
+slow ones, so "any idle CPU" means "a weak CPU".
+
+Cold app launch shows **no** benefit from any of this and is flat to within noise at every boost
+level. The win is entirely in the idle-to-active ramp, which only frame timing can measure — this
+is why it was originally, wrongly, recorded as rejected.
+
 ## Not in the module, but worth doing
 
 | Change | Effect | How |
